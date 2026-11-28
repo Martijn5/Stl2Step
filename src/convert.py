@@ -297,6 +297,21 @@ def schrijf_preview(solid, pad):
         f.write(lijnen.astype("<f4").tobytes())
 
 
+def vat_samen(overgeslagen):
+    """Groepeer gelijke redenen: één rapportregel per soort i.p.v. per stukje."""
+    per_reden = {}
+    for k, reden in overgeslagen:
+        aantal, tris = per_reden.get(reden, (0, 0))
+        per_reden[reden] = (aantal + 1, tris + k)
+    regels = []
+    for reden, (aantal, tris) in per_reden.items():
+        if aantal == 1:
+            regels.append("niet omgezet: %s (%d driehoekjes)" % (reden, tris))
+        else:
+            regels.append("niet omgezet: %d× %s (%d driehoekjes)" % (aantal, reden, tris))
+    return regels
+
+
 def main():
     import os
     import sys
@@ -336,7 +351,7 @@ def main():
                 regels.append("preview maken mislukt (%s)" % e)
         regels.append("vlakke gebieden: %d, gaten herkend: %d" % (vlakken, len(gaten)))
         regels += meldingen
-        regels += ["niet omgezet: %s (%d driehoekjes)" % (reden, k) for k, reden in overgeslagen]
+        regels += vat_samen(overgeslagen)
     except Exception:
         code = 1
         regels.append(traceback.format_exc())
