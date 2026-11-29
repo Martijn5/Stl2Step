@@ -317,6 +317,42 @@ def snij_gaten(solid, gaten, meldingen):
     return solid.removeSplitter()
 
 
+def rond_af(solid, afrondingen, meldingen):
+    """Maak elke afronding eerst scherp (vulstuk erbij) en rond hem dan echt af met makeFillet."""
+    import FreeCAD as App
+    import Part
+    V = App.Vector
+    for a in afrondingen:
+        as_, r = a["as_"], a["r"]
+        lengte = a["z1"] - a["z0"]
+        tekst = "afronding R%.2f mm, lengte %.1f mm" % (r, lengte)
+        basis = a["centrum"] + a["z0"] * as_
+        hoek = a["hoekpunt"] - a["centrum"]
+        punten = [basis, basis + r * a["e1"], basis + hoek, basis + r * a["e2"], basis]
+        try:
+            vlak = Part.Face(Part.makePolygon([V(*p) for p in punten]))
+            vul = vlak.extrude(V(*(as_ * lengte)))
+            scherp = solid.fuse(vul).removeSplitter()
+            rand = None
+            for e in scherp.Edges:
+                q = [np.array(v.Point) for v in e.Vertexes]
+                if len(q) == 2 and all(np.linalg.norm(np.cross(p - a["hoekpunt"], as_)) < 1e-3 for p in q):
+                    rand = e
+                    break
+            if rand is None:
+                meldingen.append("✗ " + tekst + "  (scherpe rand niet gevonden)")
+                continue
+            nieuw = scherp.makeFillet(r, [rand])
+            if nieuw.isValid():
+                solid = nieuw
+                meldingen.append("✓ " + tekst)
+            else:
+                meldingen.append("✗ " + tekst + "  (afronden gaf ongeldige vorm)")
+        except Exception as e:
+            meldingen.append("✗ " + tekst + "  (fout: %s)" % e)
+    return solid
+
+
 def schrijf_preview(solid, pad):
     """Licht 3D-model voor de webpagina: driehoekjes + de randen van de echte vlakken.
     Formaat: b"S2P1", uint32 aantal driehoeken, uint32 aantal lijnstukken, daarna float32-coordinaten."""
@@ -387,6 +423,11 @@ def main():
                 solid = snij_gaten(solid, gaten, meldingen)
             except Exception as e:
                 regels.append("gaten snijden mislukt (%s); gaten blijven facetten" % e)
+        if afrondingen:
+            try:
+                solid = rond_af(solid, afrondingen, meldingen)
+            except Exception as e:
+                regels.append("ronding mislukt (%s); rondingen blijven facetten" % e)
         if not solid.isValid():
             raise ValueError(f"geen massief deel: STL is niet waterdicht, repareer de mesh {bron}")
         solid.exportStep(doel)
