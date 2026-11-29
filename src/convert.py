@@ -25,6 +25,8 @@ MIN_DEKKING = 300.0  # graden: zo veel van de omtrek moet aanwezig zijn om als v
 HOEK_AS = 2.0        # graden: vouwlijn binnen deze hoek van de cilinderas hoort bij dezelfde cilinder
 SNAP_HOEK = 0.5      # graden: as binnen deze hoek van X/Y/Z wordt exact uitgelijnd
 NAAD_TOL = 0.01      # mm: tolerantie bij het naaien van de mesh tot een solid
+MAX_BOOG_AFR = 180.0 # graden: een bolle boog tot zo groot kan een afronding van een rechte rand zijn
+MIN_LENGTE_AFR = 2.0 # een afronding moet minstens zo veel keer zijn straal lang zijn (anders: stukje van iets anders)
 
 
 # ================= herkenning (alleen numpy) =================
@@ -178,6 +180,43 @@ def pas_cilinder(P, T, n, opp, c, tris):
                 dekking=dekking, is_gat=is_gat, fout=fout), None
 
 
+def pel(P, T, n, opp, c, tris, label):
+    """Past er geen cilinder op de patch, haal dan steeds het grootste vlak eraf en probeer opnieuw.
+
+    Een afronding loopt vloeiend over in de vlakken ernaast; die plakken dan aan de
+    patch vast. De vakjes van de afronding zelf zijn smal, de vlakken ernaast groot.
+    Geeft (cil, tris) of (None, reden).
+    """
+    regs = list(np.unique(label[tris]))
+    cil, reden = pas_cilinder(P, T, n, opp, c, tris)
+    while cil is None and len(regs) > 2:
+        weg = regs.pop(int(np.argmax([opp[tris][label[tris] == r].sum() for r in regs])))
+        tris = tris[label[tris] != weg]
+        cil, _ = pas_cilinder(P, T, n, opp, c, tris)
+    if cil is None:
+        return None, reden
+    return cil, tris
+
+
+def boog_einden(P, T, tris, cil):
+    """Begin- en eindrichting (e1, e2) van de boog en het hoekpunt (de scherpe hoek zonder afronding)."""
+    as_ = cil["as_"]
+    rel = P[np.unique(T[tris])] - cil["centrum"]
+    rel = rel - np.outer(rel @ as_, as_)              # alleen het deel loodrecht op de as
+    u = rel[0] / np.linalg.norm(rel[0])
+    v = np.cross(as_, u)
+    hoek = np.sort(np.arctan2(rel @ v, rel @ u))
+    gat = np.diff(np.concatenate([hoek, [hoek[0] + 2 * np.pi]]))
+    i = int(np.argmax(gat))                            # boog = alles behalve het grootste gat
+    a1, a2 = hoek[(i + 1) % len(hoek)], hoek[i]
+    e1 = np.cos(a1) * u + np.sin(a1) * v
+    e2 = np.cos(a2) * u + np.sin(a2) * v
+    alfa = (a2 - a1) % (2 * np.pi)
+    midden = (e1 + e2) / np.linalg.norm(e1 + e2)
+    hoekpunt = cil["centrum"] + cil["r"] / math.cos(alfa / 2) * midden
+    return e1, e2, hoekpunt
+
+
 def einde_dicht(n, opp, c, cil, z_eind):
     """Heeft het gat aan deze kant een bodem? Zoek vlakke driehoekjes binnen de cirkel op die hoogte."""
     as_, r = cil["as_"], cil["r"]
@@ -190,7 +229,7 @@ def einde_dicht(n, opp, c, cil, z_eind):
 
 
 def herken(P, T):
-    """Hoofdroutine. Geeft (gaten, overgeslagen, aantal_vlakken)."""
+    """Hoofdroutine. Geeft (gaten, afronding, overgeslagen, aantal_vlakken)."""
     P, T = ontdubbel(np.asarray(P, float), np.asarray(T, np.int64))
     n, opp, c = normalen(P, T)
     # oriëntatie controleren: volume moet positief zijn (normalen naar buiten)
@@ -204,7 +243,7 @@ def herken(P, T):
     randlengte = np.linalg.norm(P[randen[:, 0]] - P[randen[:, 1]], axis=1)
     patch, aantal = gladde_patches(label, ng, n, opp, paren, randlengte)
 
-    gaten, overgeslagen = [], []
+    gaten, afrondingen, overgeslagen = [], [], []
     vlakken = 0
     for p in np.unique(patch):
         if aantal[p] <= 1:
@@ -213,7 +252,15 @@ def herken(P, T):
         tris = np.nonzero(patch == p)[0]
         cil, reden = pas_cilinder(P, T, n, opp, c, tris)
         if cil is None:
-            overgeslagen.append((len(tris), reden))
+            cil, rest = pel(P, T, n, opp, c, tris, label)
+            if cil is None:
+                overgeslagen.append((len(tris), reden))
+                continue
+            tris = rest
+        if (not cil["is_gat"] and cil["dekking"] <= MAX_BOOG_AFR
+                and cil["z1"] - cil["z0"] >= MIN_LENGTE_AFR * cil["r"]):
+            cil["e1"], cil["e2"], cil["hoekpunt"] = boog_einden(P, T, tris, cil)
+            afrondingen.append(cil)
             continue
         if not cil["is_gat"]:
             overgeslagen.append((len(tris), "uitstekende cilinder Ø%.2f (nog niet ondersteund)" % (2 * cil["r"])))
@@ -225,7 +272,7 @@ def herken(P, T):
         cil["dicht0"] = einde_dicht(n, opp, c, cil, cil["z0"])
         cil["dicht1"] = einde_dicht(n, opp, c, cil, cil["z1"])
         gaten.append(cil)
-    return gaten, overgeslagen, vlakken
+    return gaten, afrondingen, overgeslagen, vlakken
 
 
 def omschrijf(g):
@@ -234,7 +281,6 @@ def omschrijf(g):
 
 
 # ================= FreeCAD-deel =================
-
 def mesh_naar_solid(mesh):
     import Part
     vorm = Part.Shape()
@@ -330,9 +376,9 @@ def main():
         try:
             P = np.array([[p.x, p.y, p.z] for p in mesh.Topology[0]])
             T = np.array(mesh.Topology[1], dtype=np.int64)
-            gaten, overgeslagen, vlakken = herken(P, T)
+            gaten, afrondingen, overgeslagen, vlakken = herken(P, T)
         except Exception as e:
-            gaten, overgeslagen, vlakken = [], [], 0
+            gaten, afrondingen, overgeslagen, vlakken = [], [], [], 0
             regels.append("herkenning mislukt (%s); alleen vlakken samengevoegd" % e)
         solid = mesh_naar_solid(mesh)
         meldingen = []
