@@ -264,6 +264,43 @@ def einde_dicht(n, opp, c, cil, z_eind):
     return bool(m.any())
 
 
+def zoek_torus(P, T, n, c, g, kant):
+    """Is de rand van gat g aan deze kant (0 = begin, 1 = eind) afgerond?
+    Dan liggen er driehoekjes net voorbij het einde van het gat, en vormen hun punten in de
+    doorsnede (afstand tot de as, hoogte) een kwart cirkel. Geeft dict(f, z_rand, tris) of None."""
+    as_, r = g["as_"], g["r"]
+    z_eind = g["z1"] if kant else g["z0"]
+    s = 1.0 if kant else -1.0                            # richting naar buiten het gat
+    rel = c - g["centrum"]
+    t = s * (rel @ as_ - z_eind)                         # hoe ver voorbij het einde
+    rad = rel - np.outer(rel @ as_, as_)
+    rho = np.linalg.norm(rad, axis=1)
+    kand = np.nonzero((t > 1e-6) & (t < r) & (rho > r * (1 - MAX_FOUT)) & (rho < 2 * r)
+                      & (np.abs(n @ as_) < math.cos(math.radians(HOEK_VLAK))))[0]
+    if len(kand) < 8:
+        return None
+    pts = P[np.unique(T[kand])] - g["centrum"]
+    pz = s * (pts @ as_ - z_eind)
+    pr = np.linalg.norm(pts - np.outer(pts @ as_, as_), axis=1)
+    A = np.stack([pr, pz, np.ones_like(pr)], 1)
+    sol, *_ = np.linalg.lstsq(A, pr * pr + pz * pz, rcond=None)
+    mr, mz = sol[0] / 2, sol[1] / 2
+    f = math.sqrt(max(sol[2] + mr * mr + mz * mz, 0.0))
+    tol = MAX_FOUT * r
+    if f <= 0 or abs(mz) > tol or abs(mr - r - f) > tol:
+        return None                                      # geen kwart cirkel die op de gatwand aansluit
+    if np.abs(np.hypot(pr - mr, pz - mz) - f).max() > MAX_FOUT * max(f, 1.0):
+        return None
+    u = rad[kand] / np.maximum(rho[kand], 1e-12)[:, None]
+    e = np.cross(as_, [1, 0, 0] if abs(as_[0]) < 0.9 else [0, 1, 0])
+    e /= np.linalg.norm(e)
+    hoek = np.sort(np.degrees(np.arctan2(u @ np.cross(as_, e), u @ e)))
+    if 360 - np.diff(np.concatenate([hoek, [hoek[0] + 360]])).max() < MIN_DEKKING:
+        return None                                      # niet rondom: geen afgeronde gatrand
+    hoogte = float(pz.max())                             # exact: de buitenste punten liggen in het vlak
+    return dict(f=hoogte, z_rand=z_eind + s * hoogte, tris=kand)
+
+
 def herken(P, T):
     """Hoofdroutine. Geeft (gaten, afronding, overgeslagen, aantal_vlakken)."""
     P, T = ontdubbel(np.asarray(P, float), np.asarray(T, np.int64))
@@ -290,7 +327,7 @@ def herken(P, T):
         if cil is None:
             cil, rest = pel(P, T, n, opp, c, tris, label)
             if cil is None:
-                overgeslagen.append((len(tris), reden))
+                overgeslagen.append((tris, reden))
                 continue
             tris = rest
         if (not cil["is_gat"] and cil["dekking"] <= MAX_BOOG_AFR
@@ -300,15 +337,25 @@ def herken(P, T):
             afrondingen.append(cil)
             continue
         if not cil["is_gat"]:
-            overgeslagen.append((len(tris), "uitstekende cilinder Ø%.2f (nog niet ondersteund)" % (2 * cil["r"])))
+            overgeslagen.append((tris, "uitstekende cilinder Ø%.2f (nog niet ondersteund)" % (2 * cil["r"])))
             continue
         if cil["dekking"] < MIN_DEKKING:
-            overgeslagen.append((len(tris), "gedeeltelijke boog Ø%.2f, %.0f° (nog niet ondersteund)"
+            overgeslagen.append((tris, "gedeeltelijke boog Ø%.2f, %.0f° (nog niet ondersteund)"
                                  % (2 * cil["r"], cil["dekking"])))
             continue
         cil["dicht0"] = einde_dicht(n, opp, c, cil, cil["z0"])
         cil["dicht1"] = einde_dicht(n, opp, c, cil, cil["z1"])
         gaten.append(cil)
+
+    rand = set()
+    for g in gaten:
+        for kant in (0, 1):
+            t = None if g["dicht%d" % kant] else zoek_torus(P, T, n, c, g, kant)
+            g["torus%d" % kant] = t
+            if t is not None:
+                g["z%d" % kant] = t["z_rand"]
+                rand.update(t["tris"].tolist())
+    overgeslagen = [(len(tris), reden) for tris, reden in overgeslagen if not set(tris.tolist()) <= rand]
     return gaten, afrondingen, overgeslagen, vlakken
 
 
@@ -352,6 +399,42 @@ def snij_gaten(solid, gaten, meldingen):
         except Exception as e:
             meldingen.append("✗ " + omschrijf(g) + "  (fout: %s)" % e)
     return solid.removeSplitter()
+
+
+def rond_gatranden(solid, gaten, meldingen):
+    """Rond afgeronde gatranden echt af (geeft een torusvlak). Per rand: eerst scherp maken
+    (afronding opvullen met een cilinder r + f, gat opnieuw doorsnijden), dan makeFillet.
+    Lukt een stap niet, dan blijft de rand zoals hij was (facetten)."""
+    import FreeCAD as App
+    import Part
+    for g in gaten:
+        for kant in (0, 1):
+            t = g.get("torus%d" % kant)
+            if t is None:
+                continue
+            tekst = "afgeronde gatrand R%.2f mm (gat Ø%.3f)" % (t["f"], 2 * g["r"])
+            s = 1.0 if kant else -1.0
+            try:
+                basis = g["centrum"] + (t["z_rand"] - s * t["f"]) * g["as_"]
+                vul = Part.makeCylinder(g["r"] + t["f"], t["f"], App.Vector(*basis), App.Vector(*(s * g["as_"])))
+                scherp = solid.fuse(vul, FUZZY).removeSplitter()
+                scherp = snij_gaten(scherp, [g], [])
+                midden = g["centrum"] + t["z_rand"] * g["as_"]
+                rand = [e for e in scherp.Edges if type(e.Curve).__name__ == "Circle"
+                        and np.linalg.norm(np.array(e.Curve.Center) - midden) < 1e-3
+                        and abs(e.Curve.Radius - g["r"]) < 0.01 * g["r"] + 0.01]
+                if not rand:
+                    meldingen.append("✗ " + tekst + "  (scherpe rand niet gevonden)")
+                    continue
+                nieuw = scherp.makeFillet(t["f"], rand[:1])
+                if nieuw.isValid():
+                    solid = nieuw
+                    meldingen.append("✓ " + tekst)
+                else:
+                    meldingen.append("✗ " + tekst + "  (afronden gaf ongeldige vorm)")
+            except Exception as e:
+                meldingen.append("✗ " + tekst + "  (fout: %s)" % e)
+    return solid
 
 
 def rond_af(solid, afrondingen, meldingen):
@@ -460,6 +543,11 @@ def main():
                 solid = snij_gaten(solid, gaten, meldingen)
             except Exception as e:
                 regels.append("gaten snijden mislukt (%s); gaten blijven facetten" % e)
+        if gaten:
+            try:
+                solid = rond_gatranden(solid, gaten, meldingen)
+            except Exception as e:
+                regels.append("gatranden afronden mislukt (%s); randen blijven facetten" % e)
         if afrondingen:
             try:
                 solid = rond_af(solid, afrondingen, meldingen)
