@@ -55,26 +55,26 @@ def controleer_gat(g, d, diepte, blind):
 
 
 def test_doorlopend_gat():
-    gaten, overgeslagen, vlakken = h.herken(*plaat())
+    gaten, _, overgeslagen, vlakken = h.herken(*plaat())
     assert vlakken == 6 and not overgeslagen and len(gaten) == 1
     controleer_gat(gaten[0], 10.0, 10.0, blind=False)
 
 
 def test_blind_gat():
-    gaten, overgeslagen, vlakken = h.herken(*plaat(blind_diepte=6.0))
+    gaten, _,  overgeslagen, vlakken = h.herken(*plaat(blind_diepte=6.0))
     assert vlakken == 7 and not overgeslagen and len(gaten) == 1
     controleer_gat(gaten[0], 10.0, 6.0, blind=True)
 
 
 def test_fijne_mesh():
-    gaten, _, vlakken = h.herken(*plaat(N=200))
+    gaten, _, _, vlakken = h.herken(*plaat(N=200))
     assert vlakken == 6 and len(gaten) == 1
     controleer_gat(gaten[0], 10.0, 10.0, blind=False)
 
 
 def test_omgekeerde_normalen():
     P, T = plaat()
-    gaten, _, _ = h.herken(P, T[:, ::-1])
+    gaten, _, _, _ = h.herken(P, T[:, ::-1])
     assert len(gaten) == 1
     controleer_gat(gaten[0], 10.0, 10.0, blind=False)
 
@@ -114,9 +114,44 @@ def plaat_afronding(N=32, r=5.0, f=1.5, k=4, half=20.0, dikte=10.0, cx=3.0, cy=-
 
 
 def test_gat_met_afronding():
-    gaten, _, _ = h.herken(*plaat_afronding())
+    gaten, _, _, _ = h.herken(*plaat_afronding())
     assert len(gaten) == 1
     controleer_gat(gaten[0], 10.0, 8.5, blind=False)
+
+
+def doos_afronding(L=40.0, B=20.0, H=10.0, f=2.0, k=6):
+    """Doos L x B x H; rand boven-voor (y=0, z=H) afgerond met straal f in k facetten."""
+    prof = [(0.0, 0.0), (B, 0.0), (B, H)]
+    for j in range(k + 1):
+        t = np.radians(90 * j / k)
+        prof.append((f - f * np.sin(t), H - f + f * np.cos(t)))
+    m = len(prof)
+    P = [[0.0, y, z] for y, z in prof] + [[L, y, z] for y, z in prof]
+    T = []
+    for i in range(m):
+        j = (i + 1) % m
+        T += [[i, j, m + j], [i, m + j, m + i]]
+    for i in range(1, m - 1):
+        T += [[0, i + 1, i], [m, m + i, m + i + 1]]
+    return np.array(P, float), np.array(T)
+
+
+def test_rechte_afronding():
+    gaten, afrondingen, overgeslagen, _ = h.herken(*doos_afronding())
+    assert len(gaten) == 0
+    assert len(afrondingen) == 1
+    a = afrondingen[0]
+    assert abs(a["r"] -2 ) < 1e-6
+    assert np.allclose(a["hoekpunt"], [0,0, 10])
+
+
+def test_afronding_afgeronde_stl():
+    P, T = doos_afronding()
+    gaten, afrondingen, overgeslagen, _ = h.herken(np.round(P, 6), T)
+    assert len(gaten) == 0
+    assert len(afrondingen) == 1
+    a = afrondingen[0]
+    assert np.allclose(a["hoekpunt"], [0,0, 10])
 
 
 if __name__ == "__main__":
