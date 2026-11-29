@@ -27,6 +27,7 @@ SNAP_HOEK = 0.5      # graden: as binnen deze hoek van X/Y/Z wordt exact uitgeli
 NAAD_TOL = 0.01      # mm: tolerantie bij het naaien van de mesh tot een solid
 MAX_BOOG_AFR = 180.0 # graden: een bolle boog tot zo groot kan een afronding van een rechte rand zijn
 MIN_LENGTE_AFR = 2.0 # een afronding moet minstens zo veel keer zijn straal lang zijn (anders: stukje van iets anders)
+FUZZY = 1e-4         # solid zit er nog een fractie naast FUZZY dekt de restjes af
 
 
 # ================= herkenning (alleen numpy) =================
@@ -217,6 +218,41 @@ def boog_einden(P, T, tris, cil):
     return e1, e2, hoekpunt
 
 
+def leg_op_vlakken(P, T, n, opp, label, tris, cil):
+    """Leg de afronding exact op de vlakke buurvlakken, zodat het vulstuk naadloos aansluit.
+    De STL heeft afgeronde getallen (bv. 6 decimalen); dan zit het berekende hoekpunt er een
+    fractie naast en maakt FreeCAD flintertjes. De vlakken zelf zijn wel exact."""
+    nl = label.max() + 1
+    som = np.zeros((nl, 3))
+    np.add.at(som, label, n * opp[:, None])                  # oppervlak-gewogen normaal per vlak
+    vn = som / np.maximum(np.linalg.norm(som, axis=1), 1e-12)[:, None]
+    vlakken = []
+    for e in (cil["e1"], cil["e2"]):
+        raak = cil["centrum"] + cil["r"] * e                 # raakpunt van de boog met dat vlak
+        beste = None
+        for r in np.nonzero(vn @ e > math.cos(math.radians(2)))[0]:
+            pts = P[np.unique(T[label == r])]
+            d = float(np.mean(pts @ vn[r]))
+            if abs(raak @ vn[r] - d) < 0.05 * cil["r"] and (beste is None or vn[r] @ e > beste[0] @ e):
+                beste = (vn[r], d)
+        if beste is None:
+            return                                           # geen buurvlak: laat zoals het is
+        vlakken.append(beste)
+    (n1, d1), (n2, d2) = vlakken
+    as_ = np.cross(n1, n2)
+    if np.linalg.norm(as_) < 0.1:                            # vlakken (bijna) evenwijdig: geen hoek
+        return
+    as_ = as_ / np.linalg.norm(as_)
+    if as_ @ cil["as_"] < 0:
+        as_ = -as_
+    A = np.array([n1, n2, as_])
+    h = cil["centrum"] @ as_
+    centrum = np.linalg.solve(A, [d1 - cil["r"], d2 - cil["r"], h])
+    z = (P[np.unique(T[tris])] - centrum) @ as_
+    cil.update(as_=as_, centrum=centrum, e1=n1, e2=n2, z0=float(z.min()), z1=float(z.max()),
+               hoekpunt=np.linalg.solve(A, [d1, d2, h]))
+
+
 def einde_dicht(n, opp, c, cil, z_eind):
     """Heeft het gat aan deze kant een bodem? Zoek vlakke driehoekjes binnen de cirkel op die hoogte."""
     as_, r = cil["as_"], cil["r"]
@@ -260,6 +296,7 @@ def herken(P, T):
         if (not cil["is_gat"] and cil["dekking"] <= MAX_BOOG_AFR
                 and cil["z1"] - cil["z0"] >= MIN_LENGTE_AFR * cil["r"]):
             cil["e1"], cil["e2"], cil["hoekpunt"] = boog_einden(P, T, tris, cil)
+            leg_op_vlakken(P, T, n, opp, label, tris, cil)
             afrondingen.append(cil)
             continue
         if not cil["is_gat"]:
@@ -332,7 +369,7 @@ def rond_af(solid, afrondingen, meldingen):
         try:
             vlak = Part.Face(Part.makePolygon([V(*p) for p in punten]))
             vul = vlak.extrude(V(*(as_ * lengte)))
-            scherp = solid.fuse(vul).removeSplitter()
+            scherp = solid.fuse(vul, FUZZY).removeSplitter()
             rand = None
             for e in scherp.Edges:
                 q = [np.array(v.Point) for v in e.Vertexes]

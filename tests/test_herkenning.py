@@ -145,6 +145,15 @@ def test_rechte_afronding():
     assert np.allclose(a["hoekpunt"], [0,0, 10])
 
 
+def test_afronding_afgeronde_stl():
+    P, T = doos_afronding()
+    gaten, afrondingen, overgeslagen, _ = h.herken(np.round(P, 6), T)
+    assert len(gaten) == 0
+    assert len(afrondingen) == 1
+    a = afrondingen[0]
+    assert np.allclose(a["hoekpunt"], [0,0, 10])
+
+
 if __name__ == "__main__":
     for naam, f in list(globals().items()):
         if naam.startswith("test_"):
