@@ -401,6 +401,42 @@ def snij_gaten(solid, gaten, meldingen):
     return solid.removeSplitter()
 
 
+def rond_gatranden(solid, gaten, meldingen):
+    """Rond afgeronde gatranden echt af (geeft een torusvlak). Per rand: eerst scherp maken
+    (afronding opvullen met een cilinder r + f, gat opnieuw doorsnijden), dan makeFillet.
+    Lukt een stap niet, dan blijft de rand zoals hij was (facetten)."""
+    import FreeCAD as App
+    import Part
+    for g in gaten:
+        for kant in (0, 1):
+            t = g.get("torus%d" % kant)
+            if t is None:
+                continue
+            tekst = "afgeronde gatrand R%.2f mm (gat Ø%.3f)" % (t["f"], 2 * g["r"])
+            s = 1.0 if kant else -1.0
+            try:
+                basis = g["centrum"] + (t["z_rand"] - s * t["f"]) * g["as_"]
+                vul = Part.makeCylinder(g["r"] + t["f"], t["f"], App.Vector(*basis), App.Vector(*(s * g["as_"])))
+                scherp = solid.fuse(vul, FUZZY).removeSplitter()
+                scherp = snij_gaten(scherp, [g], [])
+                midden = g["centrum"] + t["z_rand"] * g["as_"]
+                rand = [e for e in scherp.Edges if type(e.Curve).__name__ == "Circle"
+                        and np.linalg.norm(np.array(e.Curve.Center) - midden) < 1e-3
+                        and abs(e.Curve.Radius - g["r"]) < 0.01 * g["r"] + 0.01]
+                if not rand:
+                    meldingen.append("✗ " + tekst + "  (scherpe rand niet gevonden)")
+                    continue
+                nieuw = scherp.makeFillet(t["f"], rand[:1])
+                if nieuw.isValid():
+                    solid = nieuw
+                    meldingen.append("✓ " + tekst)
+                else:
+                    meldingen.append("✗ " + tekst + "  (afronden gaf ongeldige vorm)")
+            except Exception as e:
+                meldingen.append("✗ " + tekst + "  (fout: %s)" % e)
+    return solid
+
+
 def rond_af(solid, afrondingen, meldingen):
     """Maak elke afronding eerst scherp (vulstuk erbij) en rond hem dan echt af met makeFillet."""
     import FreeCAD as App
@@ -507,6 +543,11 @@ def main():
                 solid = snij_gaten(solid, gaten, meldingen)
             except Exception as e:
                 regels.append("gaten snijden mislukt (%s); gaten blijven facetten" % e)
+        if gaten:
+            try:
+                solid = rond_gatranden(solid, gaten, meldingen)
+            except Exception as e:
+                regels.append("gatranden afronden mislukt (%s); randen blijven facetten" % e)
         if afrondingen:
             try:
                 solid = rond_af(solid, afrondingen, meldingen)
