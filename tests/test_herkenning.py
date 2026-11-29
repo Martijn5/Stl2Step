@@ -116,7 +116,8 @@ def plaat_afronding(N=32, r=5.0, f=1.5, k=4, half=20.0, dikte=10.0, cx=3.0, cy=-
 def test_gat_met_afronding():
     gaten, _, _, _ = h.herken(*plaat_afronding())
     assert len(gaten) == 1
-    controleer_gat(gaten[0], 10.0, 8.5, blind=False)
+    controleer_gat(gaten[0], 10.0, 10.0, blind=False)
+    assert abs(gaten[0]["torus1"]["f"] - 1.5 ) < 1e-6
 
 
 def doos_afronding(L=40.0, B=20.0, H=10.0, f=2.0, k=6):
